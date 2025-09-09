@@ -1,0 +1,150 @@
+#define BLYNK_TEMPLATE_ID "TMPL6RXM48qSS"
+#define BLYNK_TEMPLATE_NAME "Elderly Toilet Monitor"
+#define BLYNK_AUTH_TOKEN "1rGQgwWGlIrWURywcJ89xQDpDmZT88kh"
+
+#include <BLEDevice.h>
+#include <BLEUtils.h>
+#include <BLEScan.h>
+#include <BLEAdvertisedDevice.h>
+#include <WiFi.h>
+#include <BlynkSimpleEsp32.h>
+#include <time.h>
+
+// ==== WIFI + BLYNK ====
+char auth[] = BLYNK_AUTH_TOKEN;
+char ssid[] = "cteo24";
+char pass[] = "ryanteoyuhng!!!";
+
+// ==== MONITORING SETTINGS ====
+String targetMac = "EB:DA:B1:B0:32:3B";  // MAC of BLE tag to monitor
+const int RSSI_THRESHOLD = -70;
+//const unsigned long TOO_LONG_TIMEOUT = 15UL * 60UL * 1000; // 15 minutes timeout alert
+const unsigned long TOO_LONG_TIMEOUT = 1UL * 60UL * 1000; // 1 minute timout test
+#define LED_PIN 13  // GPIO13
+
+BLEScan* pBLEScan;
+
+unsigned long tagSeenStart = 0;
+bool tagCurrentlyDetected = false;
+bool alertSent = false;
+bool ledState = false;
+unsigned long lastBlinkTime = 0;
+const unsigned long BLINK_INTERVAL = 500;
+
+unsigned long lastTagSeenTime = 0;
+const unsigned long TAG_LOST_TIMEOUT = 10000; // 10 seconds
+
+String getTimeString() {
+  time_t nowSec = time(nullptr);
+  struct tm* t = localtime(&nowSec);
+  char buf[20];
+  sprintf(buf, "%04d-%02d-%02d %02d:%02d:%02d",
+          t->tm_year + 1900, t->tm_mon + 1, t->tm_mday,
+          t->tm_hour, t->tm_min, t->tm_sec);
+  return String(buf);
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LOW);
+
+  WiFi.begin(ssid, pass);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nWiFi connected");
+
+  Blynk.begin(auth, ssid, pass);
+
+  // Set timezone to GMT+8 (Singapore)
+  const long gmtOffset_sec = 8 * 3600;
+  const int daylightOffset_sec = 0;
+
+  configTime(gmtOffset_sec, daylightOffset_sec, "pool.ntp.org", "time.nist.gov");
+
+  Serial.println("Waiting for NTP time sync...");
+  time_t now = time(nullptr);
+  while (now < 8 * 3600 * 2) {  // Wait until time is synced, time > Jan 2, 1970
+    delay(500);
+    Serial.print(".");
+    now = time(nullptr);
+  }
+  Serial.println();
+  Serial.println("Time synchronized");
+
+  BLEDevice::init("");
+  pBLEScan = BLEDevice::getScan();
+  pBLEScan->setActiveScan(true);
+  pBLEScan->setInterval(100);
+  pBLEScan->setWindow(99);
+}
+
+void loop() {
+  Blynk.run();
+
+  Serial.println("Starting BLE scan (5s)...");
+  BLEScanResults results = *pBLEScan->start(5, false);
+
+  bool tagDetectedInThisScan = false;
+
+  for (int i = 0; i < results.getCount(); i++) {
+    BLEAdvertisedDevice dev = results.getDevice(i);
+    String mac = dev.getAddress().toString().c_str();
+    int rssi = dev.getRSSI();
+
+    if (mac.equalsIgnoreCase(targetMac) && rssi > RSSI_THRESHOLD) {
+      Serial.printf("Found target MAC %s with RSSI %d\n", mac.c_str(), rssi);
+      tagDetectedInThisScan = true;
+      lastTagSeenTime = millis();
+      break;
+    }
+  }
+
+  pBLEScan->clearResults();
+
+  unsigned long now = millis();
+  bool tagCurrentlyDetectedNew = (now - lastTagSeenTime) <= TAG_LOST_TIMEOUT;
+
+  if (tagCurrentlyDetectedNew && !tagCurrentlyDetected) {
+    tagSeenStart = now;
+    alertSent = false;
+    digitalWrite(LED_PIN, LOW);
+    String entryTime = getTimeString();
+    Blynk.virtualWrite(V1, entryTime);
+    Blynk.logEvent("toilet_entry", "Entry: " + entryTime);
+    Serial.println("Tag detected - timer started");
+  }
+  else if (!tagCurrentlyDetectedNew && tagCurrentlyDetected) {
+    String exitTime = getTimeString();
+    Blynk.virtualWrite(V2, exitTime);
+    Blynk.logEvent("toilet_exit", "Exit: " + exitTime);
+    Serial.println("Tag lost");
+    alertSent = false;
+    digitalWrite(LED_PIN, LOW);
+  }
+
+  tagCurrentlyDetected = tagCurrentlyDetectedNew;
+
+  if (tagCurrentlyDetected) {
+    unsigned long duration = now - tagSeenStart;
+    Serial.printf("Tag in range for %lu ms\n", duration);
+
+    if (duration >= TOO_LONG_TIMEOUT && !alertSent) {
+      Blynk.logEvent("toilet_alert", "Elderly has been in toilet for 15 minutes");
+      alertSent = true;
+      Serial.println("Blynk event alert sent");
+    }
+  }
+
+  if (alertSent) {
+    if (now - lastBlinkTime >= BLINK_INTERVAL) {
+      ledState = !ledState;
+      digitalWrite(LED_PIN, ledState ? HIGH : LOW);
+      lastBlinkTime = now;
+    }
+  }
+
+  delay(100);
+}
